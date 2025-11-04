@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>⚡  Power2B Web Miner (WASM + Stratum)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <style>
+    body {
+      background: #0b0d10;
+      color: #e7ffe7;
+      font-family: monospace;
+      margin: 0;
+      padding: 20px;
+    }
+    h2 { margin-top: 0; color: #86ffa6; }
+    label { display: block; margin-top: 10px; }
+    input {
+      width: 100%;
+      padding: 8px;
+      background: #111;
+      color: #fff;
+      border: 1px solid #333;
+      border-radius: 6px;
+    }
+    button {
+      padding: 8px 14px;
+      margin-right: 6px;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: bold;
+    }
+    #startBtn { background: #1fbf5b; color: #000; }
+    #stopBtn { background: #ff9533; color: #000; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+    .pill {
+      display: inline-block;
+      background: #101a10;
+      border: 1px solid #1c2a1c;
+      padding: 4px 10px;
+      border-radius: 100px;
+      margin-top: 6px;
+    }
+    pre {
+      background: #000;
+      color: #0f0;
+      padding: 10px;
+      border-radius: 10px;
+      height: 300px;
+      overflow-y: auto;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+  <h2>⚙️ Power2B Web CPU Miner (WASM + Stratum)</h2>
+  <div class="row">
+    <div style="flex:1 1 250px;">
+      <label>WSS Bridge URL</label>
+      <input id="bridge" value="wss://websocket-stratum.jokoooo.site/server">
+    </div>
+    <div style="flex:1 1 180px;">
+      <label>Pool (host:port)</label>
+      <input id="pool" value="asia.rplant.xyz:7022">
+    </div>
+    <div style="flex:1 1 300px;">
+      <label>Wallet / Worker</label>
+      <input id="wallet" value="mbc1qh4y3l6n3w6ptvuyvtqhwwrkld8lacn608tclxv.web">
+    </div>
+    <div style="flex:0 0 80px;">
+      <label>Threads</label>
+      <input id="threads" type="number" value="2" min="1" max="32">
+    </div>
+  </div>
+  <div class="row">
+    <button id="startBtn" onclick="startMiner()">Start</button>
+    <button id="stopBtn" onclick="stopMiner()">Stop</button>
+    <span class="pill" id="status">Status: idle</span>
+    <span class="pill" id="rate">Hashrate: 0.00 KH/s</span>
+    <span class="pill" id="acc">Accepted: 0</span>
+    <span class="pill" id="rej">Rejected: 0</span>
+  </div>
+  <pre id="log">[ready] index.js loaded</pre>
+  <script type="module" src="./index.js"></script>
+</body>
+</html>
