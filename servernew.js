@@ -11,6 +11,7 @@ import https from "https";
 import fs from "fs";
 import net from "net";
 import tls from "tls";
+import crypto from "crypto";
 import { WebSocketServer } from "ws";
 
 // === CONFIG ===
@@ -25,6 +26,36 @@ const server = https.createServer({
 });
 
 const wss = new WebSocketServer({ noServer: true });
+
+// === Helpers ===
+const hexToBuffer = (hex) => {
+  if (!hex) return Buffer.alloc(0);
+  const normalized = hex.length % 2 === 0 ? hex : `0${hex}`;
+  return Buffer.from(normalized, "hex");
+};
+const reverseBuffer = (buf) => Buffer.from(buf).reverse();
+const doubleSha256 = (buf) =>
+  crypto.createHash("sha256").update(crypto.createHash("sha256").update(buf).digest()).digest();
+
+function calculateMerkleRootHex(job, extraNonce1Hex, extraNonce2Hex) {
+  const coinbase = Buffer.concat([
+    hexToBuffer(job.coinb1 || ""),
+    hexToBuffer(extraNonce1Hex || ""),
+    hexToBuffer(extraNonce2Hex || ""),
+    hexToBuffer(job.coinb2 || ""),
+  ]);
+
+  let merkle = doubleSha256(coinbase);
+  const branch = Array.isArray(job.merkle_branch) ? job.merkle_branch : [];
+
+  for (const branchHex of branch) {
+    const branchBuf = reverseBuffer(hexToBuffer(branchHex || ""));
+    const merkleLE = reverseBuffer(merkle);
+    merkle = doubleSha256(Buffer.concat([merkleLE, branchBuf]));
+  }
+
+  return merkle.toString("hex");
+}
 
 server.on("upgrade", (req, socket, head) => {
   if (req.url === BRIDGE_PATH) {
@@ -415,6 +446,11 @@ wss.on("connection", (ws, req) => {
   let stratum = null;
   let authorized = false;
   let workerName = "web";
+  let walletAddress = "";
+  let fullWorkerName = "";
+  let extraNonce1Hex = "";
+  let extraNonce2Size = 4;
+  const jobCache = new Map();
 
   const send = (obj) => {
     try {
@@ -430,114 +466,174 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
-    // Initialize Stratum connection
-    if (msg.type === "hello") {
-      const { pool, wallet, worker, password } = msg;
-      const [host, portStr] = (pool || "").split(":");
-      const port = Number(portStr || 3333);
-      workerName = worker || "web";
+      // Initialize Stratum connection
+      if (msg.type === "hello") {
+        const { pool, wallet, worker, password } = msg;
+        const [host, portStr] = (pool || "").split(":");
+        const port = Number(portStr || 3333);
 
-      console.log(`[bridge] connecting to ${pool} for ${wallet}`);
+        workerName = worker || "web";
+        walletAddress = wallet || "";
+        fullWorkerName = wallet ? `${wallet}.${workerName}` : workerName;
+        jobCache.clear();
+        extraNonce1Hex = "";
 
-      if (stratum) {
-        try { stratum.end(); } catch {}
-        stratum = null;
-      }
+        console.log(`[bridge] connecting to ${pool} for ${wallet}`);
 
-      // Setup options and callbacks
-      const options = {
-        server: host,
-        port,
-        worker: `${wallet}.${workerName}`,
-        password: password || "x",
-        ssl: false, // if you need TLS to pool, set true
-        autoReconnectOnError: true,
-        onConnect: () => {
-          console.log("[stratum] connected");
-          send({ type: "status", status: "stratum_connected" });
-        },
-        onClose: () => {
-          console.log("[stratum] closed");
-          send({ type: "status", status: "stratum_closed" });
-        },
-        onError: (err) => {
-          console.error("[stratum] error:", err?.message || err);
-          send({ type: "error", error: err?.message || String(err) });
-        },
-        onSubscribe: (payload) => {
-          console.log("[stratum] subscribed", payload);
-          send({
-            type: "status",
-            status: "subscribed",
-            payload: {
-              extraNonce1: payload.extraNonce1 || "",
-              extraNonce2Size: payload.extraNonce2Size || 4,
-            },
-          });
-        },
-        onAuthorizeSuccess: () => {
-          authorized = true;
-          console.log("[stratum] authorized");
-          send({ type: "status", status: "authorized" });
-        },
-        onAuthorizeFail: () => {
-          authorized = false;
-          console.log("[stratum] auth failed");
-          send({ type: "status", status: "auth_failed" });
-        },
-        onNewDifficulty: (diff) => {
-          console.log("[stratum] diff", diff);
-          send({ type: "diff", diff });
-        },
-        onNewMiningWork: (job) => {
-          // job may be an object or simple params based on our processData call
+        if (stratum) {
           try {
-            const jobObj = job.job_id ? job : {
-              job_id: job.job_id || job.jobId || job.job_id,
-              prevhash: job.prevhash || job.prevhash,
-              coinb1: job.coinb1 || job.coinb1,
-              coinb2: job.coinb2 || job.coinb2,
-              merkle_branch: job.merkle_branch || job.merkle_branch,
-              version: job.version || job.version,
-              nbits: job.nbits || job.nbits,
-              ntime: job.ntime || job.ntime,
-              clean_jobs: job.clean_jobs || job.clean_jobs,
-            };
-            console.log("[job] new", jobObj.job_id);
-            send({ type: "job", job: jobObj });
-          } catch (e) {
-            console.error("[job] emit error", e);
-          }
-        },
-        onSubmitWorkSuccess: (res) => {
-          console.log("[share] accepted", res);
-          send({ type: "share_result", ok: true, res });
-        },
-        onSubmitWorkFail: (err) => {
-          console.log("[share] rejected", err);
-          send({ type: "share_result", ok: false, res: err });
-        },
-      };
+            stratum.end();
+          } catch {}
+          stratum = null;
+        }
 
-      try {
-        stratum = StratumClientFactory(options);
-        stratum.connect();
-      } catch (err) {
-        console.error("[bridge] failed to init stratum-client:", err);
-        send({
-          type: "error",
-          error: err?.message || "Failed to init stratum-client",
-        });
+        // Setup options and callbacks
+        const options = {
+          server: host,
+          port,
+          worker: fullWorkerName,
+          password: password || "x",
+          ssl: false, // if you need TLS to pool, set true
+          autoReconnectOnError: true,
+          onConnect: () => {
+            console.log("[stratum] connected");
+            send({ type: "status", status: "stratum_connected" });
+          },
+          onClose: () => {
+            console.log("[stratum] closed");
+            jobCache.clear();
+            send({ type: "status", status: "stratum_closed" });
+          },
+          onError: (err) => {
+            console.error("[stratum] error:", err?.message || err);
+            jobCache.clear();
+            send({ type: "error", error: err?.message || String(err) });
+          },
+          onSubscribe: (payload) => {
+            console.log("[stratum] subscribed", payload);
+            extraNonce1Hex = payload?.extraNonce1 || "";
+            extraNonce2Size = payload?.extraNonce2Size || 4;
+            jobCache.clear();
+            send({
+              type: "status",
+              status: "subscribed",
+              payload: {
+                extraNonce1: payload.extraNonce1 || "",
+                extraNonce2Size: payload.extraNonce2Size || 4,
+              },
+            });
+          },
+          onAuthorizeSuccess: () => {
+            authorized = true;
+            console.log("[stratum] authorized");
+            send({ type: "status", status: "authorized" });
+          },
+          onAuthorizeFail: () => {
+            authorized = false;
+            console.log("[stratum] auth failed");
+            send({ type: "status", status: "auth_failed" });
+          },
+          onNewDifficulty: (diff) => {
+            console.log("[stratum] diff", diff);
+            send({ type: "diff", diff });
+          },
+          onNewMiningWork: (job) => {
+            try {
+              const jobObj = job.job_id
+                ? job
+                : {
+                    job_id: job.job_id || job.jobId,
+                    prevhash: job.prevhash,
+                    coinb1: job.coinb1,
+                    coinb2: job.coinb2,
+                    merkle_branch: job.merkle_branch,
+                    version: job.version,
+                    nbits: job.nbits,
+                    ntime: job.ntime,
+                    clean_jobs: job.clean_jobs,
+                  };
+
+              if (!jobObj?.job_id) return;
+
+              if (!extraNonce1Hex) {
+                console.warn("[job] received before subscribe extradata ready");
+                return;
+              }
+
+              if (!jobObj.prevhash || !jobObj.coinb1 || !jobObj.coinb2 || !jobObj.version || !jobObj.nbits || !jobObj.ntime) {
+                console.warn("[job] missing required fields", jobObj);
+                return;
+              }
+
+              if (jobObj.clean_jobs) {
+                jobCache.clear();
+              }
+
+              const size = Math.max(1, Number(extraNonce2Size) || 4);
+              const extranonce2 = crypto.randomBytes(size).toString("hex");
+              const merkleRootHex = calculateMerkleRootHex(jobObj, extraNonce1Hex, extranonce2);
+
+              const browserJob = {
+                job_id: jobObj.job_id,
+                version: jobObj.version,
+                prevhash: jobObj.prevhash,
+                merkle_root: merkleRootHex,
+                nbits: jobObj.nbits,
+                ntime: jobObj.ntime,
+                extranonce2,
+                extraNonce2Size: size,
+                clean_jobs: jobObj.clean_jobs,
+              };
+
+              jobCache.set(browserJob.job_id, {
+                extranonce2,
+                ntime: browserJob.ntime,
+              });
+
+              console.log("[job] new", browserJob.job_id);
+              send({ type: "job", job: browserJob });
+            } catch (e) {
+              console.error("[job] emit error", e);
+            }
+          },
+          onSubmitWorkSuccess: (res) => {
+            console.log("[share] accepted", res);
+            send({ type: "share_result", ok: true, res });
+          },
+          onSubmitWorkFail: (err) => {
+            console.log("[share] rejected", err);
+            send({ type: "share_result", ok: false, res: err });
+          },
+        };
+
+        try {
+          stratum = StratumClientFactory(options);
+          stratum.connect();
+        } catch (err) {
+          console.error("[bridge] failed to init stratum-client:", err);
+          send({
+            type: "error",
+            error: err?.message || "Failed to init stratum-client",
+          });
+        }
+        return;
       }
-      return;
-    }
 
     // Browser submits share
     if (msg.type === "submit" && stratum) {
       try {
         const { job_id, extranonce2, ntime, nonce } = msg;
+        const cached = jobCache.get(job_id);
+        const extranonce2ToUse = cached?.extranonce2 || extranonce2;
+        const ntimeToUse = cached?.ntime || ntime;
+        const workerParam = fullWorkerName || workerName;
+
+        if (!extranonce2ToUse) {
+          throw new Error("missing extranonce2 for share");
+        }
+
         // submit via stratum client
-        stratum.submit(workerName, job_id, extranonce2, ntime, nonce);
+        stratum.submit(workerParam, job_id, extranonce2ToUse, ntimeToUse, nonce);
         send({ type: "submitted", job_id, nonce });
         console.log("[submit]", job_id, nonce);
       } catch (e) {
@@ -558,6 +654,7 @@ wss.on("connection", (ws, req) => {
   ws.on("close", () => {
     console.log("[bridge] client disconnected");
     if (stratum) stratum.end();
+    jobCache.clear();
   });
 });
 
