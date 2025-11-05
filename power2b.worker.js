@@ -4,7 +4,7 @@ let hashFunc = null;
 let running = false;
 let threadId = 0;
 let totalThreads = 1;
-let currentJob = null;
+let jobState = null;
 let hashes = 0;
 let lastRate = performance.now();
 
@@ -21,20 +21,28 @@ async function loadWasm() {
   return wasm;
 }
 
-const hexToBytes = (hex) => new Uint8Array(hex.match(/.{2}/g).map((x) => parseInt(x, 16)));
+const hexToBytes = (hex) => {
+  if (!hex || typeof hex !== "string") return new Uint8Array();
+  const normalized = hex.length % 2 === 0 ? hex : `0${hex}`;
+  const pairs = normalized.match(/.{1,2}/g) || [];
+  return new Uint8Array(pairs.map((x) => parseInt(x, 16)));
+};
 const reverse = (b) => Uint8Array.from(b).reverse();
+const parseHexUint32 = (value) => (Number.parseInt(value || "0", 16) >>> 0);
 
 function bitsToTarget(bits) {
-  const n = parseInt(bits, 16);
-  const exp = n >>> 24;
-  const mant = n & 0xffffff;
-  const target = new Uint8Array(32);
-  let i = 32 - exp;
-  if (i < 0) i = 0;
-  target[i] = (mant >>> 16) & 0xff;
-  target[i + 1] = (mant >>> 8) & 0xff;
-  target[i + 2] = mant & 0xff;
-  return target;
+  const normalized = (bits || "ffffffff").padStart(8, "0");
+  const value = BigInt(`0x${normalized}`);
+  const exp = Number((value >> 24n) & 0xffn);
+  const mant = Number(value & 0xffffffn);
+  const shift = Math.max(exp - 3, 0);
+  let targetBig = BigInt(mant) * (1n << (BigInt(8 * shift)));
+  const out = new Uint8Array(32);
+  for (let i = 31; i >= 0; i--) {
+    out[i] = Number(targetBig & 0xffn);
+    targetBig >>= 8n;
+  }
+  return out;
 }
 
 function meetsTarget(hashLE, targetBE) {
@@ -44,18 +52,6 @@ function meetsTarget(hashLE, targetBE) {
     if (hBE[i] > targetBE[i]) return false;
   }
   return true;
-}
-
-function buildHeader(job, nonce) {
-  const out = new Uint8Array(80);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, parseInt(job.version, 16), true);
-  out.set(hexToBytes(job.prevhash).reverse(), 4);
-  out.set(hexToBytes(job.merkle_root || job.merkle_branch[0] || "00".repeat(32)).reverse(), 36);
-  dv.setUint32(68, parseInt(job.ntime, 16), true);
-  dv.setUint32(72, parseInt(job.nbits, 16), true);
-  dv.setUint32(76, nonce >>> 0, true);
-  return out;
 }
 
 function hashHeader(bytes) {
@@ -69,18 +65,46 @@ function hashHeader(bytes) {
   return out;
 }
 
+function prepareJob(rawJob) {
+  if (!rawJob?.merkle_root || !rawJob?.extranonce2) {
+    throw new Error("job missing merkle_root or extranonce2");
+  }
+
+  const headerTemplate = new Uint8Array(80);
+  const view = new DataView(headerTemplate.buffer);
+  view.setUint32(0, parseHexUint32(rawJob.version), true);
+  headerTemplate.set(hexToBytes(rawJob.prevhash).reverse(), 4);
+  headerTemplate.set(hexToBytes(rawJob.merkle_root).reverse(), 36);
+  view.setUint32(68, parseHexUint32(rawJob.ntime), true);
+  view.setUint32(72, parseHexUint32(rawJob.nbits), true);
+  view.setUint32(76, 0, true);
+
+  return {
+    ...rawJob,
+    headerTemplate,
+    target: bitsToTarget(rawJob.nbits),
+  };
+}
+
 async function mine() {
-  const target = bitsToTarget(currentJob.nbits);
-  let nonce = (Math.random() * 0xffffffff) >>> 0;
-  while (running) {
-    const header = buildHeader(currentJob, nonce);
+  if (!jobState) return;
+
+  const header = jobState.headerTemplate.slice();
+  const view = new DataView(header.buffer);
+  const target = jobState.target;
+  let nonce = ((Math.random() * 0xffffffff) >>> 0) + threadId;
+  hashes = 0;
+  lastRate = performance.now();
+
+  while (running && jobState) {
+    view.setUint32(76, nonce >>> 0, true);
     const hash = hashHeader(header);
     hashes++;
     if (meetsTarget(hash, target)) {
       post("share", {
-        job_id: currentJob.job_id,
-        extranonce2: (Math.random() * 0xffffffff >>> 0).toString(16).padStart(8, "0"),
-        ntime: currentJob.ntime,
+        job_id: jobState.job_id,
+        extranonce2: jobState.extranonce2,
+        ntime: jobState.ntime,
         nonce: nonce.toString(16).padStart(8, "0"),
       });
     }
@@ -101,14 +125,26 @@ onmessage = async (e) => {
   if (m.type === "start") {
     threadId = m.id || 0;
     totalThreads = m.total || 1;
-    currentJob = m.job;
     running = true;
     await loadWasm();
+    try {
+      jobState = prepareJob(m.job);
+    } catch (err) {
+      post("error", { error: err?.message || String(err) });
+      running = false;
+      return;
+    }
     mine();
   } else if (m.type === "job") {
-    currentJob = m.job;
+    try {
+      jobState = prepareJob(m.job);
+    } catch (err) {
+      post("error", { error: err?.message || String(err) });
+      running = false;
+    }
   } else if (m.type === "stop") {
     running = false;
+    jobState = null;
     close();
   }
 };
